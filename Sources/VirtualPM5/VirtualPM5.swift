@@ -215,6 +215,10 @@
 //                               (defeats the detector's quiet-tick gate BY DESIGN — proves the
 //                               gate); quiet under ~2s risks the app's 1Hz rest sampler missing
 //                               the quiet window entirely.
+//  -VirtualPM5FirstFrameDelaySeconds <s> (SemperClock-3ylom rig, 2026-12-11) after each program accept
+//                               the erg sends NO telemetry notify (0x0031/32/33/35, FTMS) for <s> s;
+//                               CSAFE and 0x0039 still flow. Models the real PM5's 5-10 s re-arm
+//                               (device 2026-07-25). 0 < s <= 10, else REFUSED (hold off). Default off.
 //  -VirtualPM5StepOffSeconds <s> (SemperClock-n8e4, owner ruling 2026-10-10) after each piece ENDS the
 //                               athlete STEPS OFF the erg for <s> seconds (the round's other
 //                               movements) and an armed piece waits for them: flywheel start =
@@ -611,6 +615,13 @@ public final class VirtualPM5 {
         /// instead fails the OTHER way and phantom-completes (the SC-apma shape), so the knob
         /// discriminates both failure modes, not just one. false = OFF, bit-identical to today.
         var parkedOdometerUntilStroke: Bool = false
+        /// SemperClock-3ylom rig (master ruling 2026-12-11): `-VirtualPM5FirstFrameDelaySeconds <s>` — after each
+        /// program is accepted the erg sends NO telemetry notify (0x0031, 0x0032, 0x0033, 0x0035, FTMS 0x2AD1) for
+        /// `<s>` seconds; CSAFE responses and 0x0039/0x003A still flow. Device truth 2026-07-25 (real PM5, iPad chipper):
+        /// re-arms took 5-10 s, while this emulator's first frame of a new piece lands within one tick, so the app's
+        /// window between an arm and its first handled frame (where 3ylom lives) was ~0.5 s in every sim run. Range
+        /// (0, 10] s: under the consumer's 12 s fresh-piece gate timeout. 0 = OFF, bit-identical to today.
+        var firstFrameDelaySeconds: Double = 0
         /// SC-7nqt.2.4: `-VirtualPM5InitialState 'inProgress:<target>m@<current>m'` —
         /// the erg boots ALREADY mid-piece (a distance row `current`/`target` m in),
         /// so the app connects to a running piece it never programmed (cold adoption).
@@ -653,6 +664,18 @@ public final class VirtualPM5 {
             guard let parts = raw?.split(separator: "-", omittingEmptySubsequences: false), parts.count == 2,
                   let a = Double(parts[0]), let b = Double(parts[1]), a < b, b <= 3600 else { return nil }
             return (a, b)
+        }
+
+        /// SemperClock-3ylom rig: `-VirtualPM5FirstFrameDelaySeconds` parsed once, purely (unit-locked). nil = not given
+        /// (OFF). A number in (0, 10] is the hold; anything else — missing value, non-numeric, 0, negative, over 10,
+        /// NaN — is a refusal with its reason and seconds 0.
+        static func resolveFirstFrameDelay(_ raw: String?) -> (seconds: Double, refusal: String?) {
+            guard let raw else { return (0, nil) }
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            guard let s = Double(t), s.isFinite, s > 0, s <= 10 else {
+                return (0, "'\(raw)' REFUSED — needs (0, 10] seconds; first-frame hold OFF (SemperClock-3ylom rig)")
+            }
+            return (s, nil)
         }
 
         public static func fromLaunchArguments() -> Config {
@@ -835,6 +858,12 @@ public final class VirtualPM5 {
             // SC-6qh6: a parked armed erg reports the PREVIOUS piece's odometer until a stroke.
             if d.object(forKey: "VirtualPM5ParkedOdometerUntilStroke") != nil {
                 c.parkedOdometerUntilStroke = d.bool(forKey: "VirtualPM5ParkedOdometerUntilStroke")
+            }
+            // SemperClock-3ylom rig: hold telemetry after each program accept. A bad value REFUSES (prints why, the
+            // hold stays off), never clamped or defaulted.
+            if d.object(forKey: "VirtualPM5FirstFrameDelaySeconds") != nil {
+                let r = Self.resolveFirstFrameDelay(d.string(forKey: "VirtualPM5FirstFrameDelaySeconds"))
+                if let why = r.refusal { print("🧪 VPM5 ❌ -VirtualPM5FirstFrameDelaySeconds \(why)") } else { c.firstFrameDelaySeconds = r.seconds }
             }
             // SC-7nqt.2.4: cold mid-piece adoption. Format 'inProgress:500m@165m'.
             if let raw = d.string(forKey: "VirtualPM5InitialState"),
@@ -1124,6 +1153,10 @@ public final class VirtualPM5 {
     /// SemperClock-n8e4 (`-VirtualPM5StepOffSeconds`): the tick at which the stepped-off athlete is back on the erg —
     /// set at each piece end, cleared by the flywheel start it held. nil = on the erg (always nil with the knob off).
     private var stepOffUntilTick: Int?
+    /// SemperClock-3ylom rig (`-VirtualPM5FirstFrameDelaySeconds`): the tick until which no telemetry notify is sent
+    /// after a program accept. nil = sending (always nil with the knob off).
+    private var telemetryHeldUntilTick: Int?
+    private var telemetryHeld: Bool { telemetryHeldUntilTick.map { totalTicks < $0 } ?? false }
     /// SemperClock-n8e4: one "armed, athlete still off" line per wait, not one per tick.
     private var stepOffWaitAnnounced = false
 
@@ -1816,6 +1849,10 @@ public final class VirtualPM5 {
                       distance > 0 ? distance : frozenDistance,
                       workoutTypeByte)
         phase = .staleWindow(framesLeft: 2, then: .arm(piece))
+        if config.firstFrameDelaySeconds > 0 {
+            telemetryHeldUntilTick = totalTicks + Int((config.firstFrameDelaySeconds / 0.5).rounded(.up))
+            print("🧪 VPM5 ⏳ program accepted — telemetry HELD \(String(format: "%.1f", config.firstFrameDelaySeconds))s (no 0x0031/32/33/35/FTMS notify) before the new piece's first frame (SemperClock-3ylom rig, FirstFrameDelay)")
+        }
         switch piece {
         case .distance(let m):
             logTransition("distance program accepted: \(m)m → stale window → armed zeros")
@@ -1889,6 +1926,10 @@ public final class VirtualPM5 {
         }
         advancePhase()
         applyHRRecoveryIfPiecelessAndEnabled()   // SC-3wbx
+        if let u = telemetryHeldUntilTick, totalTicks >= u {   // SemperClock-3ylom rig: the hold ends; this tick sends
+            telemetryHeldUntilTick = nil
+            print("🧪 VPM5 ⏳ telemetry hold RELEASED — first frame of the new piece goes out now (SemperClock-3ylom rig)")
+        }
         emitGeneralStatus()
         emitAdditionalStatus1()
         emitAdditionalStatus2()   // SC-fadm: 0x0033 live additional status 2
@@ -2076,7 +2117,9 @@ public final class VirtualPM5 {
                 stepOffWaitAnnounced = true
                 print("🧪 VPM5 🚶 piece ARMED, athlete still OFF the erg — back in \(String(format: "%.1f", Double(until - totalTicks) * 0.5))s (SemperClock-n8e4)")
             }
-            if (Double(armedTicks) * 0.5 >= config.startDelay && athleteOnErg) || athleteAlreadyPulling {
+            // SemperClock-3ylom rig (FirstFrameDelay): an erg still re-arming has not shown the new piece yet, so no
+            // stroke can start it — else its first frame after the hold carries metres (ARM-ODOMETER DIRTY, rig 0755).
+            if ((Double(armedTicks) * 0.5 >= config.startDelay && athleteOnErg) || athleteAlreadyPulling) && !telemetryHeld {
                 let heldBySteppingOff = stepOffUntilTick != nil
                 stepOffUntilTick = nil
                 rowingTicks = 0
@@ -2438,6 +2481,7 @@ public final class VirtualPM5 {
     }
 
     private func emitGeneralStatus() {
+        guard !telemetryHeld else { return }   // SemperClock-3ylom rig: FirstFrameDelay hold
         let v = wireValues()
         var bytes: [UInt8] = []
         bytes += u24LE(Int(v.elapsed * 100))
@@ -2466,6 +2510,7 @@ public final class VirtualPM5 {
     }
 
     private func emitAdditionalStatus1() {
+        guard !telemetryHeld else { return }   // SemperClock-3ylom rig: FirstFrameDelay hold
         let v = wireValues()
         let rowingLive = !scriptStopped && isRowingPhase
         let speed = rowingLive ? 500.0 / currentPace : 0
@@ -2497,6 +2542,7 @@ public final class VirtualPM5 {
     /// 0-7 (elapsed, interval count, avg power, total calories); bytes 8-19 are populated with
     /// self-consistent split values (§3 layout) but the parser ignores them.
     private func emitAdditionalStatus2() {
+        guard !telemetryHeld else { return }   // SemperClock-3ylom rig: FirstFrameDelay hold
         let v = wireValues()
         let avgW = pieceWattSamples > 0 ? Int((pieceWattSum / Double(pieceWattSamples)).rounded()) : 0
         let totalCal = Int(pieceEnergyTotal.rounded())
@@ -2559,6 +2605,7 @@ public final class VirtualPM5 {
     /// distance are load-bearing today — treat the force fields as shape, not truth, and re-derive
     /// them from a capture before any assertion depends on them.
     private func emitStrokeData() {
+        guard !telemetryHeld else { return }   // SemperClock-3ylom rig: FirstFrameDelay hold
         let v = wireValues()
         let strokePeriod = 60.0 / Double(max(1, config.strokeRate))
         let strokeDistance = max(0, distance - lastStrokeDistance)
@@ -2587,6 +2634,7 @@ public final class VirtualPM5 {
     }
 
     private func emitFTMSPair() {
+        guard !telemetryHeld else { return }   // SemperClock-3ylom rig: FirstFrameDelay hold
         let v = wireValues()
         let rowingLive = isRowingPhase && !scriptStopped && !wedged
         let watts = rowingLive ? Int(wattsNow()) : 0
