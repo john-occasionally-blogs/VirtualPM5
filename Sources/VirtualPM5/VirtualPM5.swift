@@ -1048,6 +1048,11 @@ public final class VirtualPM5 {
         if case .rowing = phase { return false }
         return Double(restStrokeQuietTicks) * 0.5 >= config.rowDuringRestQuietSeconds
     }
+    /// SemperClock-iga0j (rig): true while the APP's between-repeat rest runs, set by the mock bullpen driver under
+    /// `-MockAthleteStopsAtRepeatCap`. A real athlete stops pulling at "Time!"; without this the emulator rowed the open piece on
+    /// through the rest (154.5 m in a 30 s rest, run 20261210-184831). While true, a running piece's clock runs but no metres
+    /// accrue and no stroke is emitted, and an armed piece waits unstarted. Default false: every existing scenario is unchanged.
+    static var athleteSitsOutAppRest = false
     /// SC-0wi8: true once an offline ACK has wedged the erg. Latched for the rest of the
     /// session — the modelled escape from a wedge is a physical power-cycle, not a command.
     private var wedged = false
@@ -2066,7 +2071,7 @@ public final class VirtualPM5 {
             // into the armed piece during the remaining rest (the SC-qq4w shape).
             let athleteAlreadyPulling = isRestStroking
             // SemperClock-n8e4: a stepped-off athlete is not on the erg yet, however long the piece has been armed.
-            let athleteOnErg = stepOffUntilTick.map { totalTicks >= $0 } ?? true
+            let athleteOnErg = (stepOffUntilTick.map { totalTicks >= $0 } ?? true) && !Self.athleteSitsOutAppRest   // iga0j
             if !athleteOnErg, Double(armedTicks) * 0.5 >= config.startDelay, !stepOffWaitAnnounced, let until = stepOffUntilTick {
                 stepOffWaitAnnounced = true
                 print("🧪 VPM5 🚶 piece ARMED, athlete still OFF the erg — back in \(String(format: "%.1f", Double(until - totalTicks) * 0.5))s (SemperClock-n8e4)")
@@ -2123,6 +2128,8 @@ public final class VirtualPM5 {
                 distance = wedgedAtDistance
                 break
             }
+            // SemperClock-iga0j: the athlete sat down at the app's "Time!": the piece clock runs, the flywheel does not.
+            if Self.athleteSitsOutAppRest { break }
             if !scriptStopped {
                 // Bounded jitter keeps every value inside the app's plausibility filters.
                 // SC-mib2: the finishing kick swaps the base pace for the rest of the piece.
