@@ -406,6 +406,14 @@ public final class VirtualPM5 {
         /// legitimate 0x0039 lands in the app (SC-0bjb: accept-gate never closes;
         /// cooldown overwrites the saved result). 0 = off.
         var cooldownPieceMeters: Int = 0
+        /// SemperClock-ypaqi (E2 12-21): `-VirtualPM5CooldownImmediate <m>` — the athlete never stops: `cooldownImmediateGapSeconds`
+        /// (`-VirtualPM5CooldownImmediateGap <s>`, 0.1...0.45, default 0.2) after a DISTANCE piece ends, the erg is already in a new
+        /// Just Row piece and sends one 0x0031 at <m> metres, OFF the 0.5 s tick, then keeps that piece (counters reset). Lands a new
+        /// piece's frame inside the app's 0.5 s target-reached → completion window, which the tick-driven cooldown (10 s walk +
+        /// stale window + start delay) never can. REFUSED unless -VirtualPM5SummaryNeverArrives is also set: the piece leaves its
+        /// .ended walk early, so no 0x0039 could arrive anyway, and a summary landing in the window would hide the bug. 0 = off.
+        var cooldownImmediateMeters: Int = 0
+        var cooldownImmediateGapSeconds: Double = 0.2
         /// SC-7nqt.12 / SC-fadm: -VirtualPM5IntervalUnbounded — model the REAL erg's
         /// behavior of IGNORING SET_WORKOUTINTERVALCOUNT (0x18): keep arming work→rest
         /// zombie intervals PAST the programmed count, ending ONLY on manual TERMINATE
@@ -741,6 +749,20 @@ public final class VirtualPM5 {
             }
             if d.integer(forKey: "VirtualPM5CooldownPiece") > 0 {
                 c.cooldownPieceMeters = min(1_000_000, max(0, d.integer(forKey: "VirtualPM5CooldownPiece")))
+            }
+            // SemperClock-ypaqi: -VirtualPM5CooldownImmediate <m> (1...1000) [+ -VirtualPM5CooldownImmediateGap <s>, 0.1...0.45]. Refuses aloud, never clamps
+            // into a different knob: out of range, or without -VirtualPM5SummaryNeverArrives, it stays OFF.
+            if d.object(forKey: "VirtualPM5CooldownImmediate") != nil {
+                let m = d.integer(forKey: "VirtualPM5CooldownImmediate")
+                let g = d.object(forKey: "VirtualPM5CooldownImmediateGap") != nil ? d.double(forKey: "VirtualPM5CooldownImmediateGap") : 0.2
+                if !(1...1000).contains(m) || !(0.1...0.45).contains(g) {
+                    print("🧪 VPM5 ❌ -VirtualPM5CooldownImmediate REFUSED: metres \(m) (1...1000) / gap \(g)s (0.1...0.45: under 0.1 s the app's 100 ms dedup drops the frame) out of range — OFF (SemperClock-ypaqi)")
+                } else if !ProcessInfo.processInfo.arguments.contains("-VirtualPM5SummaryNeverArrives") {
+                    print("🧪 VPM5 ❌ -VirtualPM5CooldownImmediate REFUSED: needs -VirtualPM5SummaryNeverArrives (a summary in the window hides the bug) — OFF (SemperClock-ypaqi)")
+                } else {
+                    c.cooldownImmediateMeters = m
+                    c.cooldownImmediateGapSeconds = g
+                }
             }
             // SC-9ir8 pre-arm-race lock scenario: deterministic race-window timing
             // (250m @ 62 s/500m + 2s startDelay completes ~33s into a 45s EMOM
@@ -1202,6 +1224,7 @@ public final class VirtualPM5 {
     /// re-arm it.
     private var cooldownTicksUntilKeyed: Int?
     private var cooldownFired = false
+    private var cooldownImmediateFired = false   // SemperClock-ypaqi: one-shot
     /// P2c walk-over: ~10s of CONTINUOUS parked erg before the athlete keys.
     private let cooldownWalkOverTicks = 20
 
@@ -1277,6 +1300,9 @@ public final class VirtualPM5 {
             print("🧪 VPM5 🕳️ summary-never-arrives ARMED (SC-7xs4): every piece is LOGGED on the erg but NEITHER its 0x0039 NOR its paired 0x003A is ever delivered\(config.summaryDelaySeconds > 0 ? " — composed with the \(config.summaryDelaySeconds)s hold, so each summary waits out the delay and is then dropped" : "")")
         } else if config.additionalSummaryNeverArrives {
             print("🧪 VPM5 🕳️ additional-summary-never-arrives ARMED (SC-7xs4): the 0x0039 lands normally, its paired 0x003A never does — splitCount/averageWatts/calories/restTime cannot merge")
+        }
+        if config.cooldownImmediateMeters > 0 {
+            print("🧪 VPM5 🧊 COOLDOWN-IMMEDIATE ARMED (SemperClock-ypaqi): \(String(format: "%.2f", config.cooldownImmediateGapSeconds))s after a distance piece ends, one new Just Row frame at \(config.cooldownImmediateMeters)m")
         }
         if config.cooldownPieceMeters > 0 {
             print("🧪 VPM5 🧊 cooldown piece armed: athlete will key \(config.cooldownPieceMeters)m after the app piece logs")
@@ -2341,6 +2367,23 @@ public final class VirtualPM5 {
         }
         phase = .ended(piece, framesLeft: 3 + Int(rng.next() % 2))
         logTransition(note)
+        if config.cooldownImmediateMeters > 0, !cooldownImmediateFired, case .distance = piece {
+            cooldownImmediateFired = true
+            let endedAt = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + config.cooldownImmediateGapSeconds) { [weak self] in
+                guard let self else { return }
+                self.resetPieceCounters()
+                self.workoutTypeByte = 0x01
+                self.durationBytes = (0, 0x80)
+                self.distance = Double(self.config.cooldownImmediateMeters)
+                self.elapsed = self.distance / 500.0 * self.config.paceSecondsPer500
+                self.rowingTicks = 3
+                self.phase = .rowing(.justRow)
+                self.emitGeneralStatus()
+                let ms = Int(Date().timeIntervalSince(endedAt) * 1000)
+                print("🧪 VPM5 🧊 COOLDOWN-IMMEDIATE frame SENT: new Just Row 0x0031 d=\(self.config.cooldownImmediateMeters)m elapsed=\(String(format: "%.2f", self.elapsed))s (a fresh piece: below the finished piece's clock), \(ms) ms after the piece end at \(String(format: "%.3f", endedAt.timeIntervalSince1970)) (SemperClock-ypaqi)")
+            }
+        }
     }
 
     private func applyScript() {
