@@ -106,6 +106,10 @@
 //                               Once per session: a piece the athlete starts within <s> is never touched, so with the
 //                               floor between rows the FIRST long-armed piece (round 2) loses it. t <= 0 or a second
 //                               lose@ REFUSES.
+//  -VirtualPM5IgnoreProgramNumber <n>  (SemperClock-gx4fl) the n-th program since the app started (1...50) is ACKed but
+//                               NOT armed, and the clear just before it is lost: the counters keep the piece before it. The same failure as StuckWorkoutRow,
+//                               at a chosen place, for a second row in one workout. Every program's number is printed.
+//                               A bad value, or StuckWorkoutRow beside it, REFUSES: the option stays off.
 //  -VirtualPM5Script '…,disconnect@<t>:<after>'  (SC-7nqt.2.4) mid-workout BLE drop at
 //                               piece-second <t>, auto-reconnect <after>s later (default 8).
 //                               The firmware phase survives the gap so the erg keeps its
@@ -447,6 +451,10 @@ public final class VirtualPM5 {
         /// 0 = OFF, bit-identical to today.
         var stuckWorkoutRowIgnoreCount: Int = 0
         var stuckWorkoutRow: Bool { stuckWorkoutRowIgnoreCount > 0 }
+        /// SemperClock-gx4fl: `-VirtualPM5IgnoreProgramNumber <n>` — only the n-th program since the app started is ACKed and
+        /// not armed, and the clear of the TERMINATE before it is lost, so the counters keep the piece before it. `stuckWorkoutRow` always takes the FIRST ones, so a second row in one workout could not be hit. It does
+        /// not accept GoFinished from a live piece: the device rejects that. 0 = OFF, bit-identical to today.
+        var ignoredProgramNumber: Int = 0
         /// SC-o1ur (attempt 6): `-VirtualPM5DirtyOdometer <m>` — boot the erg as a LINGERING,
         /// UN-TERMINATED Just Row: phase `workoutRow`, workoutType Just Row (0x01), cumulative
         /// odometer already at <m> meters, athlete stepped off — distance FROZEN while the piece
@@ -686,6 +694,21 @@ public final class VirtualPM5 {
             return (s, nil)
         }
 
+        /// SemperClock-gx4fl: `-VirtualPM5IgnoreProgramNumber` parsed once, purely (unit-locked). A whole number 1...50, and
+        /// not beside `-VirtualPM5StuckWorkoutRow`; anything else, a missing value included, is a refusal with number 0 (OFF).
+        static func resolveIgnoredProgram(_ arguments: [String]) -> (number: Int, refusal: String?) {
+            let flag = "-VirtualPM5IgnoreProgramNumber"
+            guard let i = arguments.firstIndex(of: flag) else { return (0, nil) }
+            let raw = i + 1 < arguments.count ? arguments[i + 1] : "no value"
+            guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(raw), (1...50).contains(n) else {
+                return (0, "'\(raw)' REFUSED — needs a whole number 1...50; no program is ignored (SemperClock-gx4fl rig)")
+            }
+            guard !arguments.contains("-VirtualPM5StuckWorkoutRow") else {
+                return (0, "REFUSED beside -VirtualPM5StuckWorkoutRow, which ignores the first programs; this one is off (SemperClock-gx4fl rig)")
+            }
+            return (n, nil)
+        }
+
         public static func fromLaunchArguments() -> Config {
             var c = Config()
             let d = UserDefaults.standard  // NSArgumentDomain carries -Key value pairs
@@ -799,6 +822,10 @@ public final class VirtualPM5 {
                 let n = d.integer(forKey: "VirtualPM5StuckWorkoutRowIgnore")
                 c.stuckWorkoutRowIgnoreCount = n > 0 ? min(10, n) : 1
             }
+            // SemperClock-gx4fl: one program, by its number. A bad value REFUSES (prints why, stays off).
+            let ignored = Self.resolveIgnoredProgram(ProcessInfo.processInfo.arguments)
+            if let why = ignored.refusal { print("🧪 VPM5 ❌ -VirtualPM5IgnoreProgramNumber \(why)") }
+            c.ignoredProgramNumber = ignored.number
             // SC-o1ur attempt 6: lingering un-terminated Just Row on a dirty odometer (b888).
             if d.integer(forKey: "VirtualPM5DirtyOdometer") > 0 {
                 c.dirtyOdometerMeters = min(1_000_000, max(0, d.integer(forKey: "VirtualPM5DirtyOdometer")))
@@ -1058,6 +1085,8 @@ public final class VirtualPM5 {
     /// SC-o1ur (`-VirtualPM5StuckWorkoutRow`): how many programs have been ACKed-and-ignored so
     /// far. Once it reaches `config.stuckWorkoutRowIgnoreCount`, programming behaves normally.
     private var stuckProgramsAccepted = 0
+    /// SemperClock-gx4fl (`-VirtualPM5IgnoreProgramNumber`): programs received since the app started, Just Row included.
+    private var programsReceived = 0
     /// SC-o1ur (`-VirtualPM5DirtyOdometer`): true while the boot-time lingering un-terminated
     /// Just Row still holds the workoutRow lock. Programs received while set INSTALL WITHOUT
     /// ZEROING; TERMINATE is ignored; GoFinished clears it (see the Config doc for the
@@ -1589,6 +1618,18 @@ public final class VirtualPM5 {
             return
         }
 
+        // SemperClock-gx4fl: the same failure for one program, by its number. The number is printed for every program, so a
+        // run that ignored the wrong one can be told from a run that showed no fault.
+        if workoutType != nil, config.ignoredProgramNumber > 0 {
+            programsReceived += 1
+            print("🧪 VPM5 🔢 program number \(programsReceived), type 0x\(String(format: "%02X", workoutType ?? 0)), duration \(durationValue) (SemperClock-gx4fl rig)")
+            if programsReceived == config.ignoredProgramNumber {
+                respond(reject: false, echo: [0x76, UInt8(ids.count)] + ids)
+                print("🧪 VPM5 🪤 program number \(programsReceived) IGNORED: ACKed, NOT armed — counters stay at \(Int(energyKcal)) cal (SemperClock-gx4fl rig)")
+                return
+            }
+        }
+
         // SC-o1ur (`-VirtualPM5DirtyOdometer`): a typed program landing on the lingering
         // un-terminated Just Row is ACKed and INSTALLED — the 0x0031 workoutType flips to the
         // programmed type — but the odometer is NOT zeroed and the phase stays workoutRow
@@ -2101,7 +2142,13 @@ public final class VirtualPM5 {
                     }
                 case .clearToIdle:
                     teardownWalkActive = false
-                    resetPieceCounters()
+                    // SemperClock-gx4fl: the app TERMINATEs between two rows, and that clears the counters before the program
+                    // that is to be ignored arrives. The clear before THAT program is lost too, or nothing would be left to see.
+                    if config.ignoredProgramNumber > 1, programsReceived + 1 == config.ignoredProgramNumber {
+                        print("🧪 VPM5 🪤 clear before program number \(config.ignoredProgramNumber) LOST: counters stay at \(Int(energyKcal)) cal, \(Int(distance)) m (SemperClock-gx4fl rig)")
+                    } else {
+                        resetPieceCounters()
+                    }
                     workoutTypeByte = 0x01
                     durationBytes = (0, 0x80)
                     phase = .idle
